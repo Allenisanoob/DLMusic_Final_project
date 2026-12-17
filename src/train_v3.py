@@ -34,6 +34,7 @@ from models.style_loss_v3 import StyleFeatures, style_loss  # noqa: E402
 
 
 def parse_args():
+    """解析 v3 訓練指令列參數（和弦編碼、style loss 排程、條件 dropout、哼唱退化等）。"""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--chord", choices=["abs", "rel", "none"], default="rel", help="φ：和弦編碼（∅ 由條件 dropout 涵蓋）")
     p.add_argument("--lam-max", type=float, default=0.5, help="λ_max；0 = 不加風格 loss（ablation）")
@@ -127,11 +128,13 @@ def main():
     warmup = min(args.warmup, total // 10 + 1)
 
     def lr_scale(step):
+        """線性 Warmup 後接 Cosine Annealing 學習率排程。"""
         if step < warmup:
             return (step + 1) / warmup
         return 0.5 * (1 + math.cos(math.pi * min(1.0, (step - warmup) / max(1, total - warmup))))
 
     def lam(step):
+        """時頻風格損失權重 λ(τ) 排程（對應圖二 式 (14)）：前 lam_start 為 0，線性升至 lam_max。"""
         a, b = args.lam_start * total, args.lam_end * total
         return args.lam_max * min(1.0, max(0.0, (step - a) / max(1.0, b - a)))
 
@@ -155,12 +158,16 @@ def main():
             x, target, mask, chord, hum = (batch[k].to(device, non_blocking=True)
                                            for k in ("x", "target", "mask", "chord", "hum"))
             B = x.size(0)
+            # 條件 dropout（p=0.15）：各自獨立決定是否關掉和弦與哼唱，讓單一模型同時學會 4 種條件組合
             chord_on = torch.rand(B, device=device) >= args.cond_drop
             hum_on = torch.rand(B, device=device) >= args.cond_drop
             with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
+                # 只在 mask=True 處計算輸出頭 logits，大幅節省顯存
                 logits = model(x, mask, chord, hum, chord_on, hum_on, select=mask)
+            # 式 (11)：POP909 四聲部交叉熵 L_CE^POP
             ce, _ = ce_loss(logits, target, mask)
             lam_now = lam(state["step"])
+            # style_loss 需做 FFT / 平方和高階動差，刻意關閉 autocast 以 fp32 計算避免溢位
             with torch.autocast(device, enabled=False), torch.set_grad_enabled(lam_now > 0):
                 st = style_loss(feat, logits, target, mask, args.style_w, args.beta)[0].mean()
             loss = ce + lam_now * st if lam_now > 0 else ce

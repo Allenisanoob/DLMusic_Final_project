@@ -37,7 +37,11 @@ LABEL = {"real": "真人哼唱", "sim": "擬哼唱", "none": "無哼唱"}
 
 
 def hum_acc(gen_mel, ref_tokens):
-    """最佳整數移調下，逐格發聲音高相同的比例（分母 = 哼唱標註有聲的格數）；以及只比音級的版本。"""
+    """計算真人哼唱測試的核心指標 `hum_acc`（最佳整數移調下的逐格旋律發聲音高吻合率）與 `hum_acc_pc`（僅比對音級）。
+
+    因為模型只接收去中位數後的相對音高輪廓，且 HumTrans 哼唱與 POP909 調性無關，
+    故搜尋 `[-36, +36]` 半音移調中的最高吻合比例（分母為哼唱標註有聲格數）。
+    """
     g, r = sounding(gen_mel), sounding(ref_tokens)
     both = (g >= 0) & (r >= 0)
     n = int((r >= 0).sum())
@@ -159,7 +163,7 @@ def main():
     (out_dir / "real_hum.json").write_text(json.dumps(
         {"sigma_star": sigma, "f0": args.f0, "n": B, "table": table, "comparisons": comp,
          "pairs": [{k: v for k, v in mt.items() if k in ("name", "start", "m", "song", "bar", "lag")} for mt in meta]},
-        indent=2, ensure_ascii=False, default=float))
+        indent=2, ensure_ascii=False, default=float), encoding="utf-8")
 
     # 試聽
     clips = []

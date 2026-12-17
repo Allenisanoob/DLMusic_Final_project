@@ -88,12 +88,13 @@ def main():
                 f"[{s}] abs − rel（無增強）", diff_ci(r["abs"], sg, r["rel"], sg))
             report["delta_int"][f"{cond}:{s}:gap_aug"] = show(
                 f"[{s}] abs − rel（有增強）", diff_ci(r["abs_aug"], sg, r["rel_aug"], sg))
+            # 式 (15)：交互作用 Δ_int = (NLL_abs - NLL_rel)_無增強 - (NLL_abs - NLL_rel)_有增強
             report["delta_int"][f"{cond}:{s}"] = show(
                 f"[{s}] Δ_int（>0：增強縮小 abs 的劣勢）",
                 diff_ci(r["abs"], sg, r["rel"], sg, extra=(r["abs_aug"], r["rel_aug"])))
 
     out = args.out or Path(args.rel_aug) / f"h2_interaction_{args.split}.json"
-    out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\n寫入 {out}")
 
 

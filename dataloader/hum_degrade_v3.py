@@ -86,7 +86,20 @@ def smooth_noise(n, scale, rng):
 
 
 def simulate_hum(tokens, theta, sigma, rng, lead_pitch=None):
-    """g(mel(x_M); θ, σ)：回傳 (pitch (L,) float，無聲為 nan；onset (L,) bool)。"""
+    """擬哼唱退化函數 g(mel(x_M); θ_g, σ)（對應圖二 式 (6)）。
+
+    Args:
+        tokens: `(L,)` 遮罩區乾淨旋律 16 分格 token。
+        theta: 退化參數字典 θ_g（14 個參數，σ=1 時的基準強度）。
+        sigma: 退化縮放強度 σ（訓練時自 U(0, 2) 抽樣，驗證用 σ*）。
+        rng: NumPy 亂數生成器。
+        lead_pitch: 遮罩前最後仍在響的旋律音高（開頭為 HOLD 時使用）。
+
+    Returns:
+        `(pitch, onset)`：
+        - `pitch`: `(L,)` float，每格音高（MIDI，含連續偏差），無聲為 NaN
+        - `onset`: `(L,)` bool，起音旗標
+    """
     L = len(tokens)
     s = {k: theta[k] * sigma for k in SCALED}
     prob = lambda k: min(1.0, max(0.0, s[k]))
@@ -154,7 +167,11 @@ def simulate_hum(tokens, theta, sigma, rng, lead_pitch=None):
 
 
 def hum_features(pitch, onset):
-    """(pitch, onset) -> (L, 3) float32：[音高 − 這段哼唱的中位數, 有聲, 起音]。"""
+    """將 `(pitch, onset)` 轉成模型輸入的 `(L, 3)` 哼唱特徵（對應圖二 式 (7) 前半 `h̃_t = π_t - med π`）。
+
+    將有聲格的音高減掉該段自己的中位數，藉此消除整體移調偏移，
+    強迫模型只從哼唱中讀取相對旋律輪廓，調性交由前後文 A、C 決定。
+    """
     voiced = np.isfinite(pitch)
     ref = np.median(pitch[voiced]) if voiced.any() else 0.0
     rel = np.where(voiced, pitch - ref, 0.0)

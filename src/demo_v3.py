@@ -49,6 +49,7 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, ck = load_model(args.checkpoint, device)
     sigma_star = json.loads(args.fit.read_text(encoding="utf-8"))["sigma_star"] if args.fit else 1.0
+    # 預設比較三種擬哼唱強度：乾淨 (0)、一般真人等效 (σ*)、重度走音 (2.5)
     styles = [("乾淨哼唱（σ = 0）", "clean", 0.0), (f"一般哼唱（σ* = {sigma_star:.2f}）", "typical", sigma_star),
               (f"走音哼唱（σ = {args.heavy:g}）", "heavy", args.heavy)]
     # 同一個 seed → 同一批視窗與遮罩，只有哼唱的退化強度不同

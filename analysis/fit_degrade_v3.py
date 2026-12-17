@@ -133,6 +133,7 @@ MATCH = ("err_mean", "err_gt05", "err_gt1", "octave", "jitter", "drop", "split",
 
 
 def stat_cost(sim, real):
+    """比較模擬與真人 9 項格點統計的 log 相對距離平方和（目標函數）。"""
     return sum((np.log(0.01 + sim[k]) - np.log(0.01 + real[k])) ** 2 for k in MATCH)
 
 
@@ -240,13 +241,13 @@ def main():
                                                            "rms_within", "interval_slope", "lag")},
               "transposed_frac": float(np.mean([s["transpose"] != 0 for s in summ])),
               "recordings": len(ok), "skipped": len(bad), "split": args.split, "f0": args.f0}
-    (args.out / "fit.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
-    with open(args.out / "recordings.csv", "w", newline="") as f:
+    (args.out / "fit.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    with open(args.out / "recordings.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["name", *summ[0].keys()])
         w.writeheader()
         w.writerows({"name": r[0], **r[1]} for r in ok)
     if bad:
-        (args.out / "skipped.txt").write_text("\n".join(f"{a}\t{b}" for a, b in bad))
+        (args.out / "skipped.txt").write_text("\n".join(f"{a}\t{b}" for a, b in bad), encoding="utf-8")
 
     print(f"\n{len(ok)} 段可用（略過 {len(bad)}）；整體移調不為 0 的錄音 {report['transposed_frac']:.0%}")
     print(f"{'成分':10s}{'預設 θ':>10s}{'初值':>10s}{'擬合 θ':>10s}{'擬合/預設':>10s}")

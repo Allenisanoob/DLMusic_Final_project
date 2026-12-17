@@ -47,11 +47,13 @@ SAMPLE_KEYS = ("mel_acc", "mel_acc_pc", "on_prec", "on_rec", "vel_mae", "chord",
 
 
 def flags(B, cond, device):
+    """將條件名稱 (`none`/`chord`/`hum`/`both`) 轉為批次布林張量 `(chord_on, hum_on)`。"""
     c, h = CONDS[cond]
     return torch.full((B,), c, device=device), torch.full((B,), h, device=device)
 
 
 def unpack(batch, device):
+    """將 dataloader batch 的五個核心張量搬移到目標運算裝置。"""
     return [batch[k].to(device) for k in ("x", "target", "mask", "chord", "hum")]
 
 
@@ -80,6 +82,7 @@ def nll_rows(model, loader, device, cond):
 # ---------------------------------------------------------------- 取樣後的指標
 
 def sounding(col):
+    """將單音格點序列 `(T,)` 展開成逐格發聲中的 MIDI pitch（延音 HOLD 繼承前音，休止 REST 記為 -1）。"""
     out, cur = np.full(len(col), -1), -1
     for t, tok in enumerate(col):
         if tok < HOLD:
@@ -91,6 +94,7 @@ def sounding(col):
 
 
 def onset_pcs(row):
+    """收集單格 `(mel, bass, harm, vel)` 中所有起音的音級 (0–11) 列表。"""
     pcs = [int(row[MEL]) % 12] if row[MEL] < HOLD else []
     pcs += [int(row[BASS]) % 12] if row[BASS] < HOLD else []
     pcs += [pc for pc in range(12) if row[HARM] >> pc & 1]
@@ -98,6 +102,7 @@ def onset_pcs(row):
 
 
 def chord_tone_ratio(seq, mask, chord):
+    """計算遮罩區所有起音中屬於該小節和弦組成音的比例 `(命中數, 總起音數)`。"""
     hits = n = 0
     for t in np.flatnonzero(mask):
         root, quality = chord[t // STEPS_PER_BAR][:2]
@@ -332,7 +337,7 @@ def main():
                                         diff_ci(nll["rel", "both"]["nll"], songs, nll["rel_lam0", "both"]["nll"], songs))
 
     out = args.out or (args.rel if args.rel.is_dir() else args.rel.parent) / f"validation_v3_{args.split}.json"
-    out.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=float))
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
     print(f"\n結果存到 {out}")
 
 

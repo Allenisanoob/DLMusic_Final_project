@@ -95,7 +95,11 @@ def parse_args():
 
 
 def mel_ce(model, batch, device, hum_on=True):
-    """HumTrans 批次：遮罩格的旋律 −log p 平均（和弦關掉）。回傳 (loss, 格數)。"""
+    """HumTrans 批次計算（對應圖二 式 (13)）：只算遮罩區旋律 stream 的平均交叉熵 `L_real`。
+
+    因 HumTrans 無伴奏與和弦，此處 `chord_on` 強制為 False，伴奏 3 個 stream 在輸入即為 MASK。
+    回傳 `(loss, 遮罩格數)`。
+    """
     x, target, mask, chord, hum = (batch[k].to(device, non_blocking=True)
                                    for k in ("x", "target", "mask", "chord", "hum"))
     B = x.size(0)
@@ -107,7 +111,7 @@ def mel_ce(model, batch, device, hum_on=True):
 
 @torch.no_grad()
 def evaluate_real(model, loader, device):
-    """HumTrans VALID：旋律 NLL（有／無真人哼唱）。"""
+    """在 HumTrans VALID 上監看式 (15) 資訊量：`ΔNLL_mel^real = NLL_nohum - NLL_hum`。"""
     model.eval()
     out = {}
     for hum_on in (True, False):
@@ -209,6 +213,7 @@ def main():
             "train_args": {k: str(v) for k, v in vars(args).items()}}
 
     def real_batches():
+        """無限循環產出 HumTrans (C) 批次的產生器，配合每個 POP909 訓練步抽樣一次。"""
         while True:
             yield from real_train
 
@@ -221,16 +226,20 @@ def main():
             x, target, mask, chord, hum = (batch[k].to(device, non_blocking=True)
                                            for k in ("x", "target", "mask", "chord", "hum"))
             B = x.size(0)
+            # 條件 dropout（p=0.15）：讓模型在推論時也能應對無和弦或無哼唱情境
             chord_on = torch.rand(B, device=device) >= args.cond_drop
             hum_on = torch.rand(B, device=device) >= args.cond_drop
             with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
                 logits = model(x, mask, chord, hum, chord_on, hum_on, select=mask)
+            # 式 (11)：POP909 四聲部交叉熵 L_CE^POP
             ce, _ = ce_loss(logits, target, mask)
             lam_now = lam(state["step"])
+            # 式 (12)：風格損失在 fp32 下計算以維持複數 DFT 與高階動差精度
             with torch.autocast(device, enabled=False), torch.set_grad_enabled(lam_now > 0):
                 st = style_loss(feat, logits, target, mask, args.style_w, args.beta)[0].mean()
             loss = ce + lam_now * st if lam_now > 0 else ce
             if real_iter is not None:
+                # 式 (13) + 式 (14)：加上 HumTrans 真人哼唱旋律交叉熵 μ · L_real
                 real, _ = mel_ce(model, next(real_iter), device)
                 loss = loss + args.real_w * real
                 run_real += real.item()
@@ -252,6 +261,7 @@ def main():
             if args.max_steps and state["step"] >= args.max_steps:
                 break
 
+        # 刻意只用與 v3 相同的 POP909 val (g(θ, σ=1)) 挑選 best.pt，確保 v3 與 v3.5/v3_AH 可公平比較
         val = evaluate(model, feat, val_loader, device, args.style_w, args.beta)
         vb = evaluate(model, feat, val_bank, device, args.style_w, args.beta)
         vr = evaluate_real(model, real_val, device)

@@ -107,10 +107,11 @@ def _units(rec, min_voiced=0.3):
     both = np.isfinite(ref) & np.isfinite(pitch)
     if both.sum() < 4 or both.sum() < min_voiced * np.isfinite(ref).sum():
         return []
-    off = np.median(pitch[both] - ref[both])          # 整段移調＋微調；模型只看中位數相減後的走向，所以先去掉
+    off = np.median(pitch[both] - ref[both])          # 式 (8) δ_r：整段中位偏移；模型只看去中位數後的走向，所以先扣除
     units = []
     for i, (a, b, p, _) in enumerate(notes):
         nxt = notes[i + 1][0] if i + 1 < len(notes) else min(len(tokens), b + STEPS_PER_BAR)
+        # 式 (8)：u_j = (音符長度, 音符內偏差 e_j, 起音遮罩, 音尾 gap 偏差 e_j^gap, gap 起音遮罩)
         units.append((b - a, (pitch[a:b] - p - off).astype(np.float32), onset[a:b].copy(),
                       (pitch[b:nxt] - p - off).astype(np.float32), onset[b:nxt].copy()))
     return units
@@ -136,6 +137,18 @@ class ErrorBank:
                 "octave_err": float(np.mean(np.abs(dev[ok]) > 6))}
 
     def transplant(self, tokens, rng, lead_pitch=None):
+        """(A) 誤差移植（對應圖二 式 (9)）：從誤差庫隨機取一段錄音並依序挑選最接近音長的誤差片段貼到目標旋律。
+
+        Args:
+            tokens: `(L,)` 遮罩區目標旋律 16 分格 token。
+            rng: NumPy 亂數生成器。
+            lead_pitch: 遮罩前最後一個仍在響的旋律音高（若遮罩開頭為 HOLD 時使用）。
+
+        Returns:
+            `(pitch, onset)`，格式與 `simulate_hum` 完全相同：
+            - `pitch`: `(L,)` float，MIDI 音高（無聲為 NaN）
+            - `onset`: `(L,)` bool，起音位置
+        """
         L = len(tokens)
         pitch = np.full(L, np.nan)
         onset = np.zeros(L, bool)
@@ -143,21 +156,22 @@ class ErrorBank:
         rec, ptr = self.recs[int(rng.integers(len(self.recs)))], 0
         ptr = int(rng.integers(len(rec)))
         for i, (a, b, p, has) in enumerate(notes):
-            if ptr >= len(rec):                       # 這段錄音用完：換一段
+            if ptr >= len(rec):                       # 這段錄音用完：換一段以保留新的連續漂移片段
                 rec, ptr = self.recs[int(rng.integers(len(self.recs)))], 0
-            cand = rec[ptr:ptr + self.lookahead]
+            cand = rec[ptr:ptr + self.lookahead]      # 在接下來 K (=4) 個音符記錄中候選
+            # 式 (9)：挑 log(記錄音長 / 目標音長) 最接近的誤差記錄
             j = int(np.argmin([abs(np.log(u[0] / (b - a))) for u in cand]))
             n_len, dev, on, gdev, gon = cand[j]
             ptr += j + 1
             n = b - a
-            idx = np.minimum((np.arange(n) * n_len) // n, n_len - 1)      # 音符部分依長度伸縮
+            idx = np.minimum((np.arange(n) * n_len) // n, n_len - 1)      # 音符主體依長度線性伸縮
             pitch[a:b] = p + dev[idx]
             for k in np.flatnonzero(on):
                 onset[a + min(n - 1, (k * n) // n_len)] = True
-            if not has:                               # 遮罩開頭延續進來的音：沒有起音
+            if not has:                               # 遮罩開頭延續進來的音：不應標記新起音
                 onset[a] = False
             end = notes[i + 1][0] if i + 1 < len(notes) else L
-            g = min(end - b, len(gdev))               # 音符之後到下一個音之前：不伸縮，只截斷
+            g = min(end - b, len(gdev))               # 音符之後到下一個音之間的休止 gap：不伸縮，直接截斷（保留拖長／換氣）
             if g > 0:
                 pitch[b:b + g] = p + gdev[:g]
                 onset[b:b + g] |= gon[:g]
@@ -191,11 +205,12 @@ class POP909HumInfillingV35(POP909HumInfilling):
         return tokens, chord
 
     def __getitem__(self, i):
+        """組裝訓練／驗證樣本（對應圖二 式 (6)）：依機率 `bank_p` 選擇使用真實誤差移植 (A) 或退化模擬器 g。"""
         item = super().__getitem__(i)
         item["aug_k"] = torch.tensor(self._last_aug[0])
         item["aug_s"] = torch.tensor(self._last_aug[1], dtype=torch.float32)
         if self.bank is None or self.bank_p <= 0:
-            item["hum_src"] = torch.tensor(0)
+            item["hum_src"] = torch.tensor(0)        # 0 代表哼唱來自模擬器 g
             return item
         sid, _, b, span = self.items[i]
         rng = (np.random.default_rng(int(torch.randint(2**31, ()).item())) if span is None
@@ -206,11 +221,12 @@ class POP909HumInfillingV35(POP909HumInfilling):
         mask = item["mask"].numpy()
         mel = item["target"][:, MEL].numpy()
         lo = int(np.flatnonzero(mask)[0])
+        # 式 (6)：以機率 p = bank_p 使用誤差移植 (A) 產生哼唱特徵
         pitch, onset = self.bank.transplant(mel[mask], rng, lead_pitch=_sounding(mel[:lo]))
         hum = np.zeros((len(mask), N_HUM_FEAT), np.float32)
         hum[mask] = hum_features(pitch, onset)
         item["hum"] = torch.from_numpy(hum)
-        item["hum_src"] = torch.tensor(1)
+        item["hum_src"] = torch.tensor(1)            # 1 代表哼唱來自 ErrorBank 真實誤差移植
         return item
 
 

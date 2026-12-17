@@ -1,18 +1,22 @@
-"""v3 POP909 dataloader：多軌 16 分格點 + 和弦 + 擬哼唱（圖 hum_chord_infilling_v3.png (A)）。
+"""v3 POP909 dataloader：多軌 16 分格點 + 和弦 + 擬哼唱（對應圖二 式 (1) 與 POP909 格點化管線）。
 
-每個 16 分格點 t 是一個複合 token x_t = (mel, bass, harm, vel)，T = 16B：
-    mel   MELODY 音軌，同一格取最高音（和 v1 的 token 完全相同）：0–127 起音、HOLD、REST
-    bass  BRIDGE＋PIANO 中低於 BASS_MAX 的音，同一格取最低音：0–127 起音、HOLD、REST
-    harm  BRIDGE＋PIANO 其餘起音的音級集合（12-bit），0 = 這格沒有伴奏起音
-    vel   這格所有起音的平均力度分 8 級（每級 16），8 = 這格沒有起音
-遮罩區 M 的每個 stream 都換成各自的 MASK。模型對每個 stream 各出一個 softmax，
-也就是 V = V_mel × V_bass × V_harm × V_vel 上的因式分解分布（逐格獨立、格內 stream 獨立）。
+每個 16 分音符格點 t 是一個四聲部複合 token x_t = (mel, bass, harm, vel)，總長 T = 16 * n_bars（預設 256 格）：
+    mel   MELODY 音軌，同一格取最高音（與 v1 token 完全一致）：0–127 起音、128=HOLD、129=REST
+    bass  BRIDGE＋PIANO 中低於 BASS_MAX(55, G3) 的伴奏音，同一格取最低音：0–127 起音、128=HOLD、129=REST
+    harm  BRIDGE＋PIANO 其餘起音的音級集合（12-bit bitmask，0..4095），0 = 這格沒有和聲伴奏起音
+    vel   這格所有起音的平均力度分 8 級（每級寬 16，0..7），8 = 這格沒有任何起音（NO_VEL）
 
-每筆資料：n_bars 個連續 4/4 小節，遮住連續 2 或 4 小節（前後至少各留 1 小節），
-遮罩區至少要有一個旋律起音（哼唱才有東西可哼）。
-哼唱 h̃ = g(mel(x_M); θ_g, σ) 在取資料時才模擬：訓練時 σ ~ U(sigma)，驗證／測試時 σ 固定、
-亂數由 (seed, 歌, 起始小節) 決定，所以不同模型、不同 σ 看到的是同一批視窗與遮罩。
+遮罩區 M 的每個 stream 都換成各自的 MASK_ID = N_OUT = (130, 130, 4096, 9)。
+模型對四個 stream 各輸出一個獨立 softmax，即因式分解分布 V = V_mel × V_bass × V_harm × V_vel。
 
+每筆訓練／評估視窗：
+    - 16 個連續 4/4 小節（T = 256），隨機遮住連續 2 或 4 小節（前後至少各留 1 小節）
+    - 遮罩區內至少要有一個旋律起音（確保哼唱條件不為空）
+    - 擬哼唱 h̃ = g(mel(x_M); θ_g, σ) 在 __getitem__ 動態模擬：
+        訓練時 σ ~ U(sigma)，驗證／測試時 σ 固定，且亂數種子由 (seed, song_id, 起始小節) 決定，
+        確保不同模型與不同 σ 評估同一批固定視窗與遮罩。
+
+用法：
     python dataloader/POPloader_v3.py      # 建立快取、檢查 mel 和 v1 一致、印出統計與一筆範例
 """
 import os
@@ -34,18 +38,20 @@ from dataloader.pop_common import (BEATS_PER_BAR, HOLD, MODES, NO_ROOT, QUALITIE
                                   longest_overlap, notes_to_grid, parse_chord, parse_key,
                                   read_intervals, save_atomic)
 
+# 預設資料根目錄：優先讀環境變數 POP909_ROOT，未設定時回退到專案目錄下的 data/POP909
 DATA_ROOT = Path(os.environ.get("POP909_ROOT", ROOT / "data" / "POP909"))
 CACHE_DIR = Path.home() / ".cache" / "pop909_infilling"
 CACHE_VERSION = 1
 
+# 四聲部串流定義與詞彙表大小（對應圖二 式 (1)）
 STREAMS = ("mel", "bass", "harm", "vel")
 MEL, BASS, HARM, VEL = range(4)
-N_OUT = (130, 130, 4096, 9)              # 每個 stream 可預測的類別數
-MASK_ID = N_OUT                          # 每個 stream 的 MASK 就是下一個 id
-N_IN = tuple(n + 1 for n in N_OUT)
+N_OUT = (130, 130, 4096, 9)              # 輸出類別數：0..127 + HOLD(128) + REST(129)；harm 12-bit；vel 0..7 + NO_VEL(8)
+MASK_ID = N_OUT                          # 每個 stream 的 MASK token 就是該輸出詞彙表的下一個 ID
+N_IN = tuple(n + 1 for n in N_OUT)       # 輸入 Embedding 大小 = N_OUT + 1 (含 MASK)
 NO_HARM, NO_VEL, N_VEL_BINS = 0, 8, 8
-BASS_MAX = 55                            # 低於 G3 的伴奏音才算低音聲部
-ACC_TRACKS = ("BRIDGE", "PIANO")
+BASS_MAX = 55                            # MIDI 55 = G3；嚴格低於 G3 的伴奏音才歸入低音 (bass) 聲部
+ACC_TRACKS = ("BRIDGE", "PIANO")         # POP909 伴奏音軌名稱
 
 
 # ---------------------------------------------------------------- MIDI
@@ -79,16 +85,17 @@ def read_tracks(path):
 
 
 def vel_bin(v):
+    """將 MIDI 力度 (1–127) 線性量化為 0..7 共 8 個等級（每級寬 16）。"""
     return min(N_VEL_BINS - 1, max(0, (int(round(v)) - 1) // 16))
 
 
 def vel_center(b):
-    """力度分級 -> MIDI velocity（該級中點）。"""
+    """將力度分級 (0..7) 還原為該級中點的 MIDI velocity（輸出試聽 MIDI 時使用）。"""
     return 16 * b + 8.5
 
 
 def tracks_to_grid(tracks, beat_times):
-    """回傳 (步數, 4) 的複合 token。"""
+    """將單首歌曲的多軌 MIDI 音符量化為 `(n_steps, 4)` 的 16 分格點複合 token（式 (1)）。"""
     n_steps = (len(beat_times) - 1) * STEPS_PER_BEAT
     beat_idx = np.arange(len(beat_times))
     to_step = lambda sec: int(round(np.interp(sec, beat_times, beat_idx) * STEPS_PER_BEAT))
@@ -280,8 +287,9 @@ class POP909HumInfilling(Dataset):
         a, m = span
         sigma = float(rng.uniform(*self.sigma)) if isinstance(self.sigma, (tuple, list)) else float(self.sigma)
 
-        flat = tokens.reshape(-1, 4)
+        flat = tokens.reshape(-1, 4)     # 攤平為 (T, 4)，T = n_bars * 16
         lo, hi = a * STEPS_PER_BAR, (a + m) * STEPS_PER_BAR
+        # 抓遮罩前最後仍在響的旋律音高，作為遮罩開頭若為 HOLD 時的銜接音高
         lead = _sounding(flat[:lo, MEL])
         pitch, onset = simulate_hum(flat[lo:hi, MEL], self.theta, sigma, rng, lead_pitch=lead)
         hum = np.zeros((len(flat), N_HUM_FEAT), np.float32)
@@ -291,6 +299,7 @@ class POP909HumInfilling(Dataset):
         mask[lo:hi] = True
         target = torch.from_numpy(flat.copy())
         mask_t = torch.from_numpy(mask)
+        # 遮罩區 M 內的四個 stream 全部替換成各自對應的 MASK_ID（式 (1)）
         x = torch.where(mask_t[:, None], torch.tensor(MASK_ID), target)
         return {"x": x, "target": target, "mask": mask_t, "chord": torch.from_numpy(chord.copy()).long(),
                 "hum": torch.from_numpy(hum), "sigma": torch.tensor(sigma, dtype=torch.float32)}

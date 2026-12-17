@@ -43,6 +43,7 @@ AUG_VERSION = 1
 # ---------------------------------------------------------------- 快取
 
 def _shift_tracks(tracks, k):
+    """在 MIDI 音符層將所有音軌整體移調 `k` 半音，超出合法範圍 0–127 的音符直接捨棄（對應圖二 式 (2) 音域檢查）。"""
     return {name: [(a, b, p + k, v) for a, b, p, v in notes if 0 <= p + k <= 127]
             for name, notes in tracks.items()}
 
@@ -104,7 +105,15 @@ def cache_path(root=DATA_ROOT):
 
 
 def build_cache(root=DATA_ROOT, jobs=16):
-    dirs = sorted(d for d in Path(root).iterdir() if d.is_dir() and d.name.isdigit())
+    """預先建置所有 POP909 歌曲 12 種移調 (-5..+6) 與原始力度的增強快取檔。"""
+    root = Path(root)
+    if not root.exists():
+        raise FileNotFoundError(
+            f"找不到 POP909 資料夾：{root}（請設定環境變數 POP909_ROOT）"
+        )
+    dirs = sorted(d for d in root.iterdir() if d.is_dir() and d.name.isdigit())
+    if not dirs:
+        raise FileNotFoundError(f"{root} 底下沒有歌曲資料夾")
     with ProcessPoolExecutor(jobs) as ex:
         out = dict(ex.map(_job, dirs, chunksize=4))
     path = cache_path(root)
@@ -132,7 +141,7 @@ def vel_bins(v):
 
 
 def transpose_chord(chord, k):
-    """(bars, 4) [root, quality, tonic, mode] -> 移調 k 半音。"""
+    """`(bars, 4)` [root, quality, tonic, mode] -> 同步移調 `k` 半音（式 (2) 和弦移調，NO_ROOT 不變）。"""
     c = chord.copy()
     has_root = c[:, 0] != NO_ROOT
     c[has_root, 0] = (c[has_root, 0] + k) % 12
@@ -141,7 +150,7 @@ def transpose_chord(chord, k):
 
 
 def shift_tokens(tokens, k):
-    """token 層移調：mel、bass 的起音 +k（HOLD、REST 不動），harm 音級集合循環位移 k。"""
+    """token 層移調（式 (2)）：mel、bass 起音 +k（HOLD/REST 不動），harm 的 12-bit 音級集合循環左移 k 位元。"""
     t = tokens.copy()
     for c in (MEL, BASS):
         on = t[..., c] < HOLD

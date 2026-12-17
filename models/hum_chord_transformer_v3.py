@@ -34,29 +34,42 @@ from models.common_layers import ChordEncoder, MHAttention, PositionalEmbedding 
 
 
 class HumEncoder(nn.Module):
-    """E_h：逐格的哼唱特徵 -> d 維，再加上遮罩格的位置編碼 P_M。"""
+    """哼唱編碼器 E_h（對應圖二 式 (7)）：將遮罩區逐格哼唱特徵編碼為 `(B, 1+L, d)` 記憶序列。
+
+    設計細節：
+    - 僅抽出 `mask=True` 的格點並依時間排序，保留 2 小節 (32) 與 4 小節 (64) 混批的彈性。
+    - 結合離散四捨五入相對音高嵌入（±max_rel 半音 + 無聲 token）與 5 維連續特徵
+      `[rel/12, sin(2π·rel/12)·voiced, cos(2π·rel/12)·voiced, voiced, onset]`。
+    - 加上與主序列共用的正弦位置編碼 `pe[order]`，讓 Cross-Attention 知道哼唱對應哪一格。
+    - 在序列最前面串接一個可學習的 `∅` (`self.null`) token；當 `hum_on=False` 時 `valid` 只剩
+      `∅` 為 True，讓 Cross-Attention 退化為無條件基準而不會出現全 -inf NaN。
+    """
 
     def __init__(self, dim, max_rel=24):
         super().__init__()
         self.max_rel = max_rel
-        self.pitch = nn.Embedding(2 * max_rel + 2, dim)        # 四捨五入的相對音高；最後一個 = 無聲
+        # 離散相對音高詞彙：[-max_rel .. +max_rel] 共 2*max_rel+1 個，加上最後 1 個代表「無聲」
+        self.pitch = nn.Embedding(2 * max_rel + 2, dim)
         self.feat = nn.Sequential(nn.Linear(5, dim), nn.GELU(), nn.Linear(dim, dim))
         self.null = nn.Parameter(torch.randn(1, 1, dim) * 0.02)
         self.norm = nn.LayerNorm(dim)
 
     def forward(self, hum, mask, hum_on, pe):
-        """hum (B, T, 3)、mask (B, T)、hum_on (B,) bool、pe (≥T, d) -> C (B, 1+L, d)、valid (B, 1+L)"""
+        """hum `(B, T, 3)`、mask `(B, T)`、hum_on `(B,)` bool、pe `(>=T, d)` -> C `(B, 1+L, d)`, valid `(B, 1+L)`。"""
         B, T, _ = hum.shape
         count = mask.sum(1)
         L = int(count.max())
-        order = torch.sort((~mask).to(torch.int8), dim=1, stable=True).indices[:, :L]   # 遮罩格依時間排前面
+        # 將每個樣本中 mask=True 的格點依原本時間順序集中到前 L 格
+        order = torch.sort((~mask).to(torch.int8), dim=1, stable=True).indices[:, :L]
         h = hum.gather(1, order.unsqueeze(-1).expand(-1, -1, hum.size(-1)))
         rel, voiced, onset = h.unbind(-1)
+        # 離散音高索引（無聲指定為 2*max_rel + 1）
         idx = torch.where(voiced > 0, rel.round().clamp(-self.max_rel, self.max_rel) + self.max_rel,
                           torch.full_like(rel, 2 * self.max_rel + 1)).long()
         ang = 2 * math.pi * rel / 12
+        # 5 維連續特徵：八度縮放音高 + 音級圓周 (sin, cos) + 有聲 + 起音
         feats = torch.stack([rel / 12, torch.sin(ang) * voiced, torch.cos(ang) * voiced, voiced, onset], -1)
-        c = self.pitch(idx) + self.feat(feats) + pe[order]
+        c = self.pitch(idx) + self.feat(feats) + pe[order]  # 式 (7)：加上對應位置編碼 P_M
         valid = (torch.arange(L, device=mask.device)[None] < count[:, None]) & hum_on[:, None]
         c = torch.cat([self.null.expand(B, 1, -1).to(c.dtype), c], 1)
         valid = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=mask.device), valid], 1)
@@ -64,12 +77,14 @@ class HumEncoder(nn.Module):
 
 
 class CrossAttention(nn.Module):
+    """主序列對哼唱記憶 `C` 的 Multi-Head Cross-Attention（Q=主序列, K/V=哼唱序列）。"""
+
     def __init__(self, dim, heads, dropout):
         super().__init__()
         self.heads, self.dropout = heads, dropout
         self.q = nn.Linear(dim, dim)
         self.kv = nn.Linear(dim, 2 * dim)
-        self.out = nn.Linear(dim, dim)      # W_o：正常初始化（gate 從 0 開始，所以 W_o 不能也是 0）
+        self.out = nn.Linear(dim, dim)      # W_o：維持標準初始化（因 gate α 初始為 0，W_o 不可同時為 0）
 
     def forward(self, u, c, valid):
         B, T, D = u.shape
@@ -82,7 +97,7 @@ class CrossAttention(nn.Module):
 
 
 class Block(nn.Module):
-    """(B) 圖：pre-LN，SA → gated CA → FFN，三個殘差。"""
+    """雙向 Transformer 基本層（對應圖二 式 (10)）：pre-LN，SA -> tanh(α) 閘控 CA -> FFN。"""
 
     def __init__(self, dim, heads, dropout, gate=True):
         super().__init__()
@@ -91,41 +106,58 @@ class Block(nn.Module):
         self.ca = CrossAttention(dim, heads, dropout)
         self.ffn = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(4 * dim, dim))
         self.drop = nn.Dropout(dropout)
+        # 閘門參數 α 初始為 0 -> tanh(0)=0，訓練初期模型先穩定學習上下文，再逐步打開哼唱分支
         self.alpha = nn.Parameter(torch.zeros(())) if gate else None
 
     def gate(self):
         return torch.tanh(self.alpha) if self.alpha is not None else 1.0
 
     def forward(self, h, c, valid):
-        u = h + self.drop(self.sa(self.ln1(h)))
-        v = u + self.gate() * self.drop(self.ca(self.ln2(u), c, valid))
-        return v + self.drop(self.ffn(self.ln3(v)))
+        u = h + self.drop(self.sa(self.ln1(h)))                              # 式 (10): U = H + SA(LN(H))
+        v = u + self.gate() * self.drop(self.ca(self.ln2(u), c, valid))      # 式 (10): V = U + tanh(α)·CA(LN(U), C)
+        return v + self.drop(self.ffn(self.ln3(v)))                          # 式 (10): H' = V + FFN(LN(V))
 
 
 class HumChordTransformer(nn.Module):
+    """v3/v3.5/v3_AH 主模型：8 層雙向 Transformer（預設 d=256, N=8, H=8，約 10.8M 參數）。"""
+
     def __init__(self, chord="rel", dim=256, layers=8, heads=8, dropout=0.1, gate=True, max_len=512):
         super().__init__()
+        # 四個 stream (mel, bass, harm, vel) 各有獨立的 token Embedding
         self.embed = nn.ModuleList(nn.Embedding(n, dim) for n in N_IN)
         for e in self.embed:
             nn.init.normal_(e.weight, std=dim ** -0.5)
         self.scale = math.sqrt(dim / len(N_IN))      # 四個 stream 相加後，每維的量級和 PE 相當
         self.pos = PositionalEmbedding(dim, max_len)
-        self.chord = ChordEncoder(chord, dim)
-        self.hum = HumEncoder(dim)
+        self.chord = ChordEncoder(chord, dim)        # 式 (4)：和弦嵌入（none / abs / rel）
+        self.hum = HumEncoder(dim)                   # 式 (7)：哼唱編碼器
         self.drop = nn.Dropout(dropout)
         self.blocks = nn.ModuleList(Block(dim, heads, dropout, gate) for _ in range(layers))
         self.norm = nn.LayerNorm(dim)
+        # 式 (10) 輸出頭：四個 stream 各接一個線性分類頭（不含 MASK）
         self.heads = nn.ModuleList(nn.Linear(dim, n) for n in N_OUT)
 
     def forward(self, x, mask, chord, hum, chord_on=None, hum_on=None, select=None):
-        """x (B, T, 4)、mask (B, T)、chord (B, bars, 4)、hum (B, T, 3)、chord_on / hum_on (B,) bool。
+        """前向傳播（式 (5) + 式 (10)）。
 
-        回傳每個 stream 的 logits：select=None 時 (B, T, n_k)；給了 (B, T) bool 時只算那些格，(N, n_k)。
+        Args:
+            x: `(B, T, 4)` 輸入複合 token（遮罩區為 MASK_ID）。
+            mask: `(B, T)` bool，True 表示遮罩區 M。
+            chord: `(B, bars, 4)` 每小節 `(root, quality, tonic, mode)`。
+            hum: `(B, T, 3)` 哼唱特徵 `[rel_pitch, voiced, onset]`。
+            chord_on: `(B,)` bool，是否啟用和弦條件（條件 dropout / HumTrans (C) 關閉時為 False）。
+            hum_on: `(B,)` bool，是否啟用哼唱條件。
+            select: `(B, T)` bool（選填）；提供時僅在 True 的格點計算輸出頭 logits 以節省記憶體。
+
+        Returns:
+            list of 4 tensors：依序為 `(mel, bass, harm, vel)` 的 logits；
+            `select=None` 時形狀為 `(B, T, n_k)`，給定 `select` 時為 `(N_sel, n_k)`。
         """
         B, T, _ = x.shape
         ones = torch.ones(B, dtype=torch.bool, device=x.device)
         chord_on = ones if chord_on is None else chord_on
         hum_on = ones if hum_on is None else hum_on
+        # 式 (5)：四個 stream embedding 相加 + 正弦位置編碼 + 遮罩區和弦嵌入
         h = sum(e(x[..., k]) for k, e in enumerate(self.embed)) * self.scale + self.pos(T)
         if self.chord.cond != "none":
             h = h + self.chord(chord, mask) * chord_on[:, None, None].to(h.dtype)

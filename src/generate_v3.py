@@ -33,9 +33,14 @@ COND_NAMES = {"none": "無條件", "chord": "和弦", "hum": "哼唱", "both": "
 
 @torch.no_grad()
 def infill(model, x, mask, chord, hum, chord_on, hum_on, temperature=0.8, gen=None):
-    """批次的由左到右抽樣：第 j 輪同時填每筆資料遮罩區的第 j 格。輸入 (B, T, 4)，回傳 (B, T, 4)。
+    """由左到右逐格自回歸抽樣填補遮罩區（每次迭代同時採樣批次中每筆資料的第 j 個遮罩格）。
 
-    限制：休止之後不能接 HOLD；這格有起音時力度不能是「無」，沒有起音時力度一定是「無」。
+    注意：訓練時遮罩區整段同時為 MASK，推論時採由左到右逐格填入並作為後續格點上下文，
+    這是目前已知的 train/inference mismatch（詳見 docs/experiments_and_limitations.md）。
+
+    硬性合法性約束：
+    - 休止符 (REST) 之後不可直接接延音 (HOLD)
+    - 若 mel/bass/harm 任一聲部有起音，力度 vel 不可抽到 NO_VEL；若全無起音，強制為 NO_VEL
     """
     model.eval()
     device = x.device
@@ -51,6 +56,7 @@ def infill(model, x, mask, chord, hum, chord_on, hum_on, temperature=0.8, gen=No
         for k in (MEL, BASS, HARM):
             lg = logits[k].float() / temperature
             if k != HARM:
+                # 若前一格為 REST，遮蔽 HOLD 避免產生孤立無頭延音
                 lg[:, HOLD] = torch.where(prev[:, k] == REST, -torch.inf, lg[:, HOLD])
             out.append(torch.multinomial(lg.softmax(-1), 1, generator=gen).squeeze(1))
         onset = (out[0] < HOLD) | (out[1] < HOLD) | (out[2] != NO_HARM)
@@ -76,6 +82,7 @@ def line_notes(col, vel):
 
 
 def harm_notes(col, vel):
+    """將 12-bit 和聲音級序列解碼為密集排列（G3–F#4）的伴奏音符列表，長度延伸至下一個起音或半小節。"""
     onsets = [t for t, h in enumerate(col) if h != NO_HARM]
     notes = []
     for i, t in enumerate(onsets):
@@ -116,6 +123,7 @@ def hum_notes(feat, ref_pitch):
 # ---------------------------------------------------------------- 輸出
 
 def write_midi(path, parts, bpm):
+    """將多聲部音符列表匯出為多軌標準 MIDI 檔。"""
     mid = mido.MidiFile(ticks_per_beat=480)
     tick = 480 // STEPS_PER_BEAT
     for ch, (name, notes, scale) in enumerate(parts):

@@ -142,13 +142,32 @@ def _spectrum(on, wt, lo, length):
 
 
 def style_loss(feat, logits_sel, target, mask, w=16, beta=1.0, eps=1.0):
-    """L_style（每筆一個值）與兩項分解。logits_sel 為模型 select=mask 的輸出（前三個 stream 用到）。"""
+    """計算閉式可微時頻風格損失 L_style（對應圖二 式 (12)）。
+
+    將前三個 stream（mel, bass, harm）的 softmax 機率分布代入閉式動差，
+    在分析窗 `W = M ± w`（預設 w=16，前後各延伸 1 小節）上比較：
+      1. 和聲 Gram 矩陣期望平方誤差：`E_p||G - G*||_F^2 = ||E[G] - G*||_F^2 + tr Cov(G)`
+      2. 節奏調變譜（三個聲部的起音 DFT 能量）log 均方誤差
+
+    Args:
+        feat: `StyleFeatures` 查表緩衝模組。
+        logits_sel: `model(..., select=mask)` 回傳的 logits list。
+        target: `(B, T, 4)` 目標標準答案 token。
+        mask: `(B, T)` bool，遮罩區 M。
+        w: 分析窗向遮罩前後延伸的格數（預設 16 格 = 1 小節）。
+        beta: 節奏調變譜項相對於 Gram 項的權重。
+        eps: log 平滑常數（避免 log(0)）。
+
+    Returns:
+        `(total_style_loss, gram_loss_detached, spec_loss_detached)`，每筆樣本各一個純量 `(B,)`。
+    """
     probs = [lg.to(torch.promote_types(lg.dtype, torch.float32)).softmax(-1) for lg in logits_sel[:3]]
     wt, lo, length = window(mask, w)
     pred = feat.moments(target, mask, probs)
     true = feat.moments(target)
     n = length.float()
 
+    # 1. 和聲 Gram 期望平方距離（含均值誤差與變異數項）
     EA, E_s2 = _gram_terms(pred)
     A_true, _ = _gram_terms(true)
     EG = (EA * wt[..., None, None]).sum(1) / n[:, None, None]
@@ -156,6 +175,7 @@ def style_loss(feat, logits_sel, target, mask, w=16, beta=1.0, eps=1.0):
     var_t = (E_s2 - EA.pow(2).sum((-1, -2))).clamp(min=0)
     gram = (EG - G_true).pow(2).sum((-1, -2)) + (var_t * wt).sum(1) / n ** 2
 
+    # 2. 節奏調變譜 log 均方誤差（式 (12)）
     pow_pred, var, kvalid = _spectrum(pred["on"], wt, lo, length)
     pow_true, _, _ = _spectrum(true["on"], wt, lo, length)
     ES = pow_pred + var[..., None]

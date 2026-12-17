@@ -21,11 +21,12 @@ sys.path.insert(0, str(ROOT))
 from dataloader.hum_degrade_v3 import quantize_f0, token_notes  # noqa: E402
 from dataloader.pop_common import HOLD, REST, STEPS_PER_BEAT, notes_to_grid  # noqa: E402
 
+# 預設資料根目錄：優先讀環境變數 HUMTRANS_ROOT，未設定時回退到專案目錄下的 data/HumTrans
 HUMTRANS_ROOT = Path(os.environ.get("HUMTRANS_ROOT", ROOT / "data" / "HumTrans"))
 F0_CACHE = Path.home() / ".cache" / "hum_f0_v3"
 SR = 16000
-HOP = 160           # 10 ms
-VOICED_TH = 0.25    # pYIN 有聲機率門檻：20 段 TRAIN 上音符內外分得最開（0.5 會漏掉約四成男聲音符）
+HOP = 160           # 10 ms（16000 Hz 下每 160 點取一幀）
+VOICED_TH = 0.25    # pYIN 有聲機率門檻：20 段 TRAIN 上音符內外分得最開（預設 0.5 會漏掉約四成男聲音符）
 
 
 def list_pairs(root=HUMTRANS_ROOT, split="TEST", limit=None, seed=0):
@@ -128,8 +129,12 @@ def clean_grid(tokens):
 
 
 def hum_grid(wav, midi, method="pyin", max_lag=1.5):
-    """一段哼唱 -> dict：pitch / onset（真人哼唱量化到 16 分格）、tokens（MIDI 標註）、edges、lag、f0 資料。"""
-        from analysis.f0_utils import best_lag, hz_to_midi
+    """將單段真人哼唱音訊與其同步 MIDI 轉為 16 分格點特徵。
+
+    流程：讀取 MIDI 16 分格點時間邊界 -> pYIN/CREPE 抽 F0 -> 以 `best_lag` 微調時間位移 ->
+    量化成逐 16 分格的 `(pitch, onset)`（格式與 `simulate_hum` 完全對齊）。
+    """
+    from analysis.f0_utils import best_lag, hz_to_midi
     notes, tokens, edges = midi_grid(midi)
     f = extract_f0(wav, method)
     times = np.arange(len(f["f0"])) * f["hop"]

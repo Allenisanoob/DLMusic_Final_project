@@ -1,6 +1,7 @@
-"""把 runs/demo_v3/showcase.html 和它用到的音檔包成單一 HTML（音檔轉 MP3 後內嵌），可直接傳給別人。
+"""將 runs/demo_v3/showcase.html 與其參照的 WAV 音檔轉為 MP3 並內嵌成單一可攜式 HTML 檔。
 
-    python src/pack_demo_v3.py            # → runs/demo_v3/Hum-to-Inpaint_demo.html
+用法：
+    python src/pack_demo_v3.py            # 輸出 runs/demo_v3/Hum-to-Inpaint_demo.html
 """
 import base64
 import io
