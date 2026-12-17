@@ -2,7 +2,7 @@
 
 供 `dataloader/POPloader_v3.py`、`dataloader/augment_v35.py`、
 `dataloader/humtrans_v3.py`、`src/train_v3.py`、`src/train_v35.py`、
-`analysis/f0_utils.py` 共用，避免與 `legacy/` 產生依賴。
+`analysis/f0_utils.py` 共用，保持現行主線模組獨立運作。
 """
 import os
 from pathlib import Path
