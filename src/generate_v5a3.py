@@ -26,9 +26,15 @@ def setup_plt():
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    plt.rcParams.update({"font.sans-serif": ["Noto Sans CJK TC", "Noto Sans CJK JP", "Droid Sans Fallback", "DejaVu Sans"],
-                         "axes.unicode_minus": False, "axes.spines.top": False, "axes.spines.right": False,
-                         "axes.grid": True, "grid.alpha": 0.25, "figure.dpi": 130})
+    plt.rcParams.update({
+        "font.sans-serif": [
+            "Noto Sans CJK TC", "Microsoft JhengHei", "PingFang TC",
+            "Noto Sans CJK JP", "Microsoft YaHei", "SimHei",
+            "Droid Sans Fallback", "DejaVu Sans",
+        ],
+        "axes.unicode_minus": False, "axes.spines.top": False, "axes.spines.right": False,
+        "axes.grid": True, "grid.alpha": 0.25, "figure.dpi": 130,
+    })
     return plt
 
 

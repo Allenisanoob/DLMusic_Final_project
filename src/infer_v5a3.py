@@ -35,8 +35,20 @@ from dataloader.hum_draft_v5a3 import W_ALIGNED, base_draft, paste_tokens  # noq
 from dataloader.hum_warp_v5a3 import WarpParams, frames_to_bins, make_hum, recording_to_bins  # noqa: E402
 from dataloader.POPloader_v5a3 import (HOLD, MASK_ID, MEL, NO_HARM, NO_VEL, REST, STEPS_PER_BAR,  # noqa: E402
                                        STEPS_PER_BEAT, default_root, load_all, pack_hum, splice)
+from dataloader.pop_common import MODES, NO_ROOT, QUALITIES  # noqa: E402
 from models.hum_chord_transformer_v5a3 import load_model  # noqa: E402
 from src.generate_v5a3 import SR, infill, line_notes, parts_of, render, setup_plt, write_midi, write_wav  # noqa: E402
+
+# ---- 和弦記號格式化常數（供選用 --html 試聽頁顯示級數與絕對和弦名） ----
+NOTE_NAMES = ("C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+DEGREE_NAMES = ("I", "bII", "II", "bIII", "III", "IV", "#IV", "V", "bVI", "VI", "bVII", "VII")
+MINOR_QUALITIES = {"min", "dim", "min7", "min6", "hdim7", "dim7", "minmaj7"}
+QUALITY_SUFFIX = {
+    "N": "N", "maj": "", "min": "m", "dim": "dim", "aug": "aug",
+    "sus2": "sus2", "sus4": "sus4", "7": "7", "maj7": "maj7", "min7": "m7",
+    "sus4(b7)": "7sus4", "maj6": "6", "min6": "m6", "hdim7": "m7b5",
+    "dim7": "dim7", "minmaj7": "mM7",
+}
 
 N_BARS = 16
 EMPTY = (REST, REST, NO_HARM, NO_VEL)
@@ -208,15 +220,15 @@ class Editor:
                                                 t["tokens"][s + n:]]) if i == j else t["tokens"] for i, t in enumerate(segs)])
         orig = tokens[s - l:s + n + r].reshape(-1, 4)
         return {"song": sid, "bar": bar, "n": n, "m": m, "shift": shift, "bpm": song_bpm(sid, self.root), "source": source,
-                "chord": fill_text, "warn": warn, "lo": lo, "hi": hi, "left": l, "right": r, "original": orig,
-                "cut": cut, "fill": out["fill"], "nohum": out["nohum"], "rule": rule, "whole": whole.reshape(-1, 4),
-                "hum": hums[self.K], "draft": draft[:L * self.K], "K": self.K, "recording": recording, "span": span,
-                "version": self.version, **info}
+                "chord": fill_text, "chord_seq": wch, "chord_on": chord_on, "warn": warn, "lo": lo, "hi": hi,
+                "left": l, "right": r, "original": orig, "cut": cut, "fill": out["fill"], "nohum": out["nohum"],
+                "rule": rule, "whole": whole.reshape(-1, 4), "hum": hums[self.K], "draft": draft[:L * self.K],
+                "K": self.K, "recording": recording, "span": span, "version": self.version, **info}
 
     # ------------------------------------------------------------ 輸出
 
-    def save(self, res, out, context=2):
-        """寫出 WAV、MIDI、result.png；回傳 [(說明, 檔名)]。"""
+    def save(self, res, out, context=2, html=False):
+        """寫出 WAV、MIDI、result.png；若 `html=True` 額外產生互動式 `index.html` 試聽頁。"""
         out = Path(out)
         out.mkdir(parents=True, exist_ok=True)
         pad = context * STEPS_PER_BAR
@@ -237,7 +249,9 @@ class Editor:
         plot_result(res, out / "result.png", context)
         (out / "info.json").write_text(json.dumps(
             {k: res[k] for k in ("song", "bar", "n", "m", "shift", "bpm", "source", "chord", "warn", "version")},
-            ensure_ascii=False, indent=1))
+            ensure_ascii=False, indent=1), encoding="utf-8")
+        if html:
+            write_index_html(res, clips, out / "index.html", context)
         return files
 
 
@@ -306,6 +320,252 @@ def plot_result(res, path, context=2):
     plt.close(fig)
 
 
+# ---------------------------------------------------------------- 選用：互動式 HTML Piano Roll 試聽頁
+
+def _fmt_cell_chord(row):
+    """將逐格和弦 `[root, quality, tonic, mode, bass, ...]` 轉為「羅馬數字級數 (絕對和弦名)」。"""
+    r, q, tonic = int(row[0]), int(row[1]), int(row[2])
+    bs = int(row[4]) if len(row) >= 5 else r
+    if r == NO_ROOT or q == 0:
+        return "N"
+    qn = QUALITIES[q]
+    suf = QUALITY_SUFFIX.get(qn, qn)
+    abs_l = NOTE_NAMES[r % 12] + suf + (f"/{NOTE_NAMES[bs % 12]}" if bs != r and bs != NO_ROOT else "")
+    deg = DEGREE_NAMES[(r - tonic) % 12]
+    if qn in MINOR_QUALITIES:
+        deg = deg.lower()
+    deg_suf = "" if qn in ("maj", "min") else (suf.removeprefix("m") if qn in MINOR_QUALITIES else suf)
+    if qn == "hdim7":
+        deg_suf = "m7b5"
+    elif qn == "minmaj7":
+        deg_suf = "M7"
+    return f"{deg}{deg_suf} ({abs_l})"
+
+
+def _chord_spans(chords_np):
+    """將 `(T, >=4)` 逐格和弦壓縮成連續相同區段 `[[start_step, end_step, label], ...]`。"""
+    spans = []
+    for t, row in enumerate(chords_np):
+        lbl = _fmt_cell_chord(row)
+        if spans and spans[-1][2] == lbl:
+            spans[-1][1] = t + 1
+        else:
+            spans.append([t, t + 1, lbl])
+    return spans
+
+
+def write_index_html(res, clips, path, context=2):
+    """產生內含 HTML5 `<canvas>` Piano Roll、逐格級數和弦列與同步播放紅線的試聽網頁（`--html` 啟用）。"""
+    import html as html_lib
+
+    pad = context * STEPS_PER_BAR
+    a = max(0, res["lo"] - pad)
+    chord_seq = res["chord_seq"]
+    chord_on = bool(res.get("chord_on", True))
+    bpm = float(res["bpm"])
+    mask_lo = res["lo"] - a
+    mask_hi_fill = res["hi"] - a
+    mask_hi_orig = mask_lo + res["n"] * STEPS_PER_BAR
+
+    # 整理每一列（原曲、挖空、補全、無哼唱、規則法）的音符與和弦區段
+    rolls, all_p = [], []
+    for label, name, seq in clips:
+        parts = {pn: [[int(s), int(l), int(p)] for s, l, p, _ in ns] for pn, ns, _ in parts_of(seq)}
+        for ns in parts.values():
+            all_p.extend(p for _, _, p in ns)
+        m_hi = mask_hi_orig if name == "original" else mask_hi_fill
+        c_end = min(len(chord_seq), a + len(seq))
+        used = chord_on and name in ("original", "fill", "nohum")
+        rolls.append({
+            "label": label, "stem": name, "n_steps": int(len(seq)),
+            "mask": [int(mask_lo), int(m_hi)], "bpm": bpm,
+            "chord_used": bool(used), "chords": _chord_spans(chord_seq[a:c_end]),
+            "parts": parts,
+        })
+    pmin, pmax = (max(24, min(all_p) - 2), min(108, max(all_p) + 2)) if all_p else (48, 84)
+    for r in rolls:
+        r["pmin"], r["pmax"] = int(pmin), int(pmax)
+
+    # 整理標題調性文字（支援中途轉調）
+    key_seen = []
+    c_slice = chord_seq[a:min(len(chord_seq), res["hi"] + pad)]
+    for row in c_slice:
+        k = (int(row[2]) % 12, int(row[3]))
+        if not key_seen or key_seen[-1] != k:
+            key_seen.append(k)
+    key_text = " → ".join(f"{NOTE_NAMES[t]} {MODES[m]}" for t, m in key_seen)
+
+    items_html = "".join(
+        f'<div class="item"><div class="row">'
+        f'<span class="label">{html_lib.escape(r["label"])}</span>'
+        f'<audio controls preload="none" src="{r["stem"]}.wav"></audio>'
+        f'<a href="{r["stem"]}.mid">MIDI</a></div>'
+        f'<canvas class="roll" data-idx="{i}" width="920" height="122" title="點擊可跳轉播放位置"></canvas></div>'
+        for i, r in enumerate(rolls)
+    )
+    rolls_json = json.dumps(rolls, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    page = f"""<!doctype html><html lang="zh-Hant"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width"><title>V5A3 試聽（歌曲 {html_lib.escape(str(res['song']))}）</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:2em auto;padding:0 1em;color:#0f172a}}
+h1{{font-size:1.35em;margin-bottom:.3em}}
+h2{{font-size:1.05em;margin:1.6em 0 .6em;padding-bottom:.25em;border-bottom:1px solid #e2e8f0}}
+.legend{{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:.88em;margin:.8em 0 1em;color:#334155}}
+.legend i{{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:4px;vertical-align:-1px}}
+.legend .mask-swatch{{background:rgba(250,204,21,.35);border:1px dashed #ca8a04}}
+.legend .hint{{color:#64748b;font-size:.92em}}
+.item{{margin:.8em 0 1.2em}}
+.row{{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:4px}}
+.label{{min-width:255px;font-weight:500;font-size:.94em}}
+audio{{height:32px;flex:1;min-width:220px;max-width:460px}}
+canvas.roll{{display:block;width:100%;height:122px;border-radius:4px;cursor:pointer}}
+</style>
+<h1>V5A3 試聽 — 歌曲 {html_lib.escape(str(res['song']))}</h1>
+<p>來源：{html_lib.escape(res['source'])}｜版本：{html_lib.escape(res['version'])}｜{bpm:g} BPM｜<a href="result.png">查看 result.png</a>｜<a href="full_song.mid">下載接回整首 full_song.mid</a></p>
+<div class="legend">
+  <span><i style="background:#2563eb"></i>MELODY</span>
+  <span><i style="background:#16a34a"></i>BASS</span>
+  <span><i style="background:#ea580c"></i>HARM</span>
+  <span><i class="mask-swatch"></i>遮罩補全區</span>
+  <span class="hint">（頂端顯示逐格級數和弦；點擊音符圖可跳轉播放）</span>
+</div>
+<h2>歌曲 {html_lib.escape(str(res['song']))}（調性：{html_lib.escape(key_text)}），第 {res['bar']} 小節起切 {res['n']}、填 {res['m']}</h2>
+{items_html}
+<script>addEventListener("play",e=>document.querySelectorAll("audio").forEach(a=>a!==e.target&&a.pause()),true)</script>
+<script>
+// ---- 顏色與繪圖設定 ----
+const ROLLS = {rolls_json};
+const PART_COLOR = {{ MELODY: "#2563eb", BASS: "#16a34a", HARM: "#ea580c" }};
+const PART_ORDER = ["HARM", "BASS", "MELODY"];
+const STEPS_PER_BAR = {STEPS_PER_BAR};
+
+// ---- 繪製單張 Piano Roll（逐格和弦列、小節線、遮罩區、四聲部音符、播放紅線） ----
+function drawRoll(canvas, data, playStep) {{
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 920;
+  const cssH = canvas.clientHeight || 122;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {{
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }}
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const topPad = 24;
+  const W = cssW, H = cssH - topPad;
+  const nSteps = Math.max(1, data.n_steps);
+  const pMin = data.pmin, pMax = Math.max(pMin + 1, data.pmax);
+  const pSpan = pMax - pMin + 1;
+  const xOf = (s) => (s / nSteps) * W;
+  const yOf = (p) => topPad + H - ((p - pMin + 1) / pSpan) * H;
+  const noteH = Math.max(2.5, H / pSpan);
+
+  ctx.fillStyle = "#f8fafc"; ctx.fillRect(0, 0, W, cssH);
+  ctx.fillStyle = "#f1f5f9"; ctx.fillRect(0, 0, W, topPad);
+
+  const [m0, m1] = data.mask;
+  if (m1 > m0) {{
+    ctx.fillStyle = "rgba(250, 204, 21, 0.22)";
+    ctx.fillRect(xOf(m0), 0, xOf(m1 - m0), cssH);
+  }}
+
+  ctx.strokeStyle = "#e2e8f0"; ctx.lineWidth = 1;
+  for (let p = Math.ceil(pMin / 12) * 12; p <= pMax; p += 12) {{
+    const y = Math.round(yOf(p) + noteH / 2) + 0.5;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }}
+  ctx.strokeStyle = "#cbd5e1";
+  for (let s = STEPS_PER_BAR; s < nSteps; s += STEPS_PER_BAR) {{
+    const x = Math.round(xOf(s)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, cssH); ctx.stroke();
+  }}
+
+  // 頂端逐格和弦區段（小節內換和弦會畫虛線分隔）
+  ctx.strokeStyle = "#cbd5e1";
+  ctx.beginPath(); ctx.moveTo(0, topPad + 0.5); ctx.lineTo(W, topPad + 0.5); ctx.stroke();
+  ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  for (const [s0, s1, lbl] of data.chords) {{
+    const inMask = (s0 >= m0 && s0 < m1);
+    if (s0 > 0 && s0 % STEPS_PER_BAR !== 0) {{
+      ctx.save(); ctx.strokeStyle = "rgba(148,163,184,0.6)"; ctx.setLineDash([2, 2]);
+      ctx.beginPath(); ctx.moveTo(xOf(s0), 0); ctx.lineTo(xOf(s0), topPad); ctx.stroke(); ctx.restore();
+    }}
+    const show = (inMask && !data.chord_used) ? "—" : lbl;
+    ctx.font = (inMask && data.chord_used) ? "600 10px system-ui,sans-serif" : "500 9.5px system-ui,sans-serif";
+    ctx.fillStyle = (inMask && data.chord_used) ? "#92400e" : (inMask ? "#94a3b8" : "#475569");
+    ctx.fillText(show, xOf(s0) + 3, topPad / 2 + 0.5);
+  }}
+
+  // 遮罩前後接縫虛線
+  if (m1 > m0) {{
+    ctx.save(); ctx.strokeStyle = "#ca8a04"; ctx.setLineDash([4, 3]); ctx.lineWidth = 1.25;
+    for (const s of [m0, m1]) {{
+      const x = xOf(s); ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, cssH); ctx.stroke();
+    }}
+    ctx.restore();
+  }}
+
+  for (const name of PART_ORDER) {{
+    const notes = data.parts[name];
+    if (!notes) continue;
+    ctx.fillStyle = PART_COLOR[name] || "#334155";
+    ctx.globalAlpha = name === "HARM" ? 0.65 : 0.9;
+    for (const [s, len, p] of notes) {{
+      if (p < pMin || p > pMax) continue;
+      ctx.fillRect(xOf(s), yOf(p), Math.max(1.5, xOf(len) - 0.8), Math.max(2, noteH - 0.6));
+    }}
+  }}
+  ctx.globalAlpha = 1.0;
+  ctx.strokeStyle = "#cbd5e1"; ctx.lineWidth = 1;
+  ctx.strokeRect(0.5, 0.5, W - 1, cssH - 1);
+
+  if (playStep !== null && playStep >= 0 && playStep <= nSteps) {{
+    const px = xOf(playStep);
+    ctx.strokeStyle = "#ef4444"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, cssH); ctx.stroke();
+  }}
+}}
+
+// ---- 綁定音訊播放進度與點擊跳轉 ----
+document.querySelectorAll("canvas.roll").forEach((canvas) => {{
+  const data = ROLLS[Number(canvas.dataset.idx)];
+  const stepSec = 60 / data.bpm / 4;
+  const audio = canvas.closest(".item").querySelector("audio");
+  let rafId = null;
+  const renderNow = () => {{
+    const step = (!audio.paused || audio.currentTime > 0) ? (audio.currentTime / stepSec) : null;
+    drawRoll(canvas, data, step);
+  }};
+  const tick = () => {{
+    renderNow();
+    if (!audio.paused && !audio.ended) rafId = requestAnimationFrame(tick);
+  }};
+  drawRoll(canvas, data, null);
+  audio.addEventListener("play", () => {{ cancelAnimationFrame(rafId); tick(); }});
+  audio.addEventListener("pause", () => {{ cancelAnimationFrame(rafId); renderNow(); }});
+  audio.addEventListener("seeked", renderNow);
+  audio.addEventListener("timeupdate", () => {{ if (audio.paused) renderNow(); }});
+  audio.addEventListener("ended", () => {{ cancelAnimationFrame(rafId); drawRoll(canvas, data, null); }});
+  canvas.addEventListener("click", (e) => {{
+    const rect = canvas.getBoundingClientRect();
+    const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    audio.currentTime = frac * data.n_steps * stepSec;
+    renderNow();
+  }});
+}});
+window.addEventListener("resize", () => {{
+  document.querySelectorAll("canvas.roll").forEach((canvas) => {{
+    const data = ROLLS[Number(canvas.dataset.idx)];
+    const audio = canvas.closest(".item").querySelector("audio");
+    const stepSec = 60 / data.bpm / 4;
+    const step = (!audio.paused || audio.currentTime > 0) ? (audio.currentTime / stepSec) : null;
+    drawRoll(canvas, data, step);
+  }});
+}});
+</script></html>"""
+    Path(path).write_text(page, encoding="utf-8")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("checkpoint", type=Path)
@@ -327,6 +587,7 @@ def main():
     p.add_argument("--data-root", type=Path, help="不給就用 --dataset 的預設位置")
     p.add_argument("--dataset", choices=["pop909", "pop909_cl"], help="歌從哪個資料集讀；預設照 checkpoint")
     p.add_argument("--out", type=Path)
+    p.add_argument("--html", action="store_true", help="額外產生含 Piano Roll 與逐格級數和弦的互動式試聽頁 index.html")
     a = p.parse_args()
     if a.hum and not a.hum.exists():
         sys.exit(f"找不到錄音 {a.hum}")
@@ -337,7 +598,7 @@ def main():
     except EditError as e:
         sys.exit(f"無法編輯：{e}")
     out = a.out or ROOT / "runs" / "infer_v5a3" / f"song{res['song']}_bar{a.bar}_cut{res['n']}_fill{res['m']}"
-    ed.save(res, out, a.context)
+    ed.save(res, out, a.context, html=a.html)
     print(f"歌曲 {res['song']}：第 {a.bar} 小節起切 {res['n']}、填 {res['m']}；{res['source']}；哼唱自動移調 {res['shift']:+d} 半音；{res['bpm']:.0f} BPM")
     if res["span"]:
         print(f"使用錄音的 {res['span'][0]:.2f}–{res['span'][1]:.2f} 秒")
